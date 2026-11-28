@@ -5,7 +5,7 @@ lockfile = true
 [tools]
 python = "3.14.8"
 uv = { version = "0.13.10", depends = ["python"] }
-kubectl = "1.37.1"
+kubectl = "1.37.3"
 cilium-cli = "0.20.3"
 gh = "2.106.0"
 k0sctl = "0.34.0"

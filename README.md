@@ -1,7 +1,7 @@
 # Runbook: Deploy Debian and Kubernetes playgrounds
 
 **Owner:** Lab operator | **Frequency:** As needed
-**Last updated:** 2026-10-24 | **Last run:** 2026-10-24
+**Last updated:** 2026-11-28 | **Last run:** 2026-11-28
 
 ## Purpose
 
@@ -312,16 +312,7 @@ Replace the manifest path with `dev.manifest.yaml` for the development playgroun
 
 ### Step 5: Create the Kubernetes playgrounds
 
-Create both multi-machine playgrounds. The k0s runbook enrolls their eight hosts in Tailscale after applying the checked-in tailnet policy.
-
-Tailscale connects the hosts in two iximiuz Labs playgrounds:
-
-| Playground | Machines |
-| --- | --- |
-| `kubernetes-01` | `control-plane-01`, `node-01`, `node-02`, `node-03` |
-| `kubernetes-02` | `control-plane-02`, `control-plane-03`, `node-04`, `node-05` |
-
-Create both playgrounds:
+Create both halves of the cluster. `kubernetes-01` hosts one controller and three workers. `kubernetes-02` hosts two controllers and two workers.
 
 ```bash
 labctl playground create kubernetes-01 \
@@ -333,23 +324,11 @@ labctl playground create kubernetes-02 \
   --file kubernetes-02.manifest.yaml
 ```
 
-Start one session for each generated playground.
-
-Do not enroll the machines from this runbook. Continue with the k0s runbook so its tailnet policy, SOPS credential handling, duplicate-hostname checks, route review, and address discovery remain in order. In particular, do not enable `--accept-routes` without the explicit routed-subnet requirement and CIDR review described there.
-
-**Expected result:** Both playground sessions run, and their eight machines are available for the enrollment procedure.
-
-**If it fails:** Resolve playground creation or startup before configuring Tailscale or running k0s.
+Start one session for each generated playground and record both **run IDs** for enrollment.
 
 ### Step 6: Hand off to the k0s runbook
 
-Follow the dedicated runbook from Step 1 to bootstrap and verify the supported Kubernetes configuration. Do not skip directly to `k0sctl apply`: the preceding steps establish tailnet policy, enroll and verify every host, reject conflicting routes, and populate the current Tailscale addresses in `docs/k0s/k0s.yaml`.
-
-Workers remain `NotReady` until you install Cilium. Complete the runbook before evaluating cluster health.
-
-**Expected result:** The k0s dry run shows only the intended cluster changes. The complete k0s runbook ends with healthy cluster and API checks.
-
-**If it fails:** Follow the failure action in the corresponding k0s runbook step. Preserve the direct `tailscale-k0s` recovery context.
+Follow the [ordered cluster runbook](docs/k0s/README.md#core-deployment) for tailnet policy, enrollment, address discovery, k0s, Cilium, and verification. Five workers should become Ready after Cilium starts. Keep the direct `tailscale-k0s` context for recovery.
 
 ## Recurring playground operations
 
@@ -483,12 +462,7 @@ For Kubernetes rollback and teardown, follow [`docs/k0s/README.md`](docs/k0s/REA
 
 ## Latest changes
 
-2026-10-24:
-
-- Resumed Kubernetes runs `6aae5d68ee725a7cc83cfdc1` and `6aae5d68ee725a7cc83cfdcb` with their disks intact.
-- Upgraded the cluster components and restored monitoring data. See the [latest cluster maintenance results](docs/k0s/README.md#latest-maintenance).
-
-Playground definitions and published images are unchanged. Replace this summary after the next maintenance run.
+On 2026-11-28, the existing Kubernetes runs `6aae5d68ee725a7cc83cfdc1` and `6aae5d68ee725a7cc83cfdcb` were upgraded in place. The eight hosts also received websocat 1.14.2. The base Dockerfile pins that release for the next image build. [Cluster versions and verification](docs/k0s/README.md#latest-maintenance)
 
 ## Playground and cluster references
 

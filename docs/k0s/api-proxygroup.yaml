@@ -1,0 +1,21 @@
+apiVersion: tailscale.com/v1alpha1
+kind: ProxyClass
+metadata:
+  name: lab-k0s-api
+spec:
+  statefulSet:
+    pod:
+      tailscaleContainer:
+        image: tailscale/k8s-proxy:v1.104.7
+---
+apiVersion: tailscale.com/v1alpha1
+kind: ProxyGroup
+metadata:
+  name: lab-k0s
+spec:
+  type: kube-apiserver
+  replicas: 2
+  proxyClass: lab-k0s-api
+  kubeAPIServer:
+    mode: auth
+    hostname: lab-k0s

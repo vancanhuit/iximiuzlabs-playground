@@ -75,7 +75,8 @@ apt-get autoclean -y
 apt-get clean -y
 rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
-curl -Lso /usr/local/bin/websocat https://github.com/vi/websocat/releases/download/v1.14.1/websocat.x86_64-unknown-linux-musl
+curl -fsSL -o /usr/local/bin/websocat https://github.com/vi/websocat/releases/download/v1.14.2/websocat.x86_64-unknown-linux-musl
+echo 'cd26f92cb507f620e2d54fe6e126f4dc191f3eee90f2b53bccf07eac0645ec84  /usr/local/bin/websocat' | sha256sum --check
 chmod 0755 /usr/local/bin/websocat
 EOF
 

@@ -1,7 +1,7 @@
 # Build and operate a k0s cluster over Tailscale
 
 **Owner:** Lab operator | **Frequency:** As needed
-**Last updated:** 2026-10-24 | **Last run:** 2026-10-24
+**Last updated:** 2026-11-28 | **Last run:** 2026-11-28
 
 Use this runbook to deploy and operate the eight-node Kubernetes cluster across two iximiuz Labs playgrounds. Complete Steps 1 through 10 before adding optional services.
 
@@ -19,97 +19,42 @@ The hosts use default Tailscale settings, file-based auth-key enrollment, and or
 | Upgrade or diagnose the cluster | [Recurring operations](#recurring-operations) and [troubleshooting](#troubleshooting) |
 | Remove services or the cluster | [Rollback and safe teardown](#rollback-and-safe-teardown) |
 
-The operator needs access to the playgrounds, tailnet, and Kubernetes cluster. Confirm the escalation contacts before maintenance.
+## Network layout
 
-## Purpose
+The two playgrounds share one tailnet. Their three controllers run etcd and the API server. Only the five workers appear in `kubectl get nodes`.
 
-The procedure joins eight Debian hosts through Tailscale and bootstraps k0s with `k0sctl`. Cilium supplies the Pod network without kube-proxy.
+| Network | Lab configuration |
+| --- | --- |
+| Nodes | Ordinary OpenSSH, etcd and API traffic use each host's `100.64.0.0/10` address on `tailscale0` (MTU `1280`). Workers reach the controllers through the local API proxy at `127.0.0.1:7443`. |
+| Pods | Cilium allocates a `/24` per worker from `10.244.0.0/16`. Cross-node traffic uses VXLAN over Tailscale with Cilium MTU `1230`. |
+| Services | Cilium handles `10.96.0.0/12` with kube-proxy replacement. Keep Pod and Service ranges out of Tailscale subnet advertisements. |
 
-The cluster uses three network layers:
+Keep each host's canonical name, matching `ssh.address` and `privateAddress`, and `privateInterface: tailscale0`. Bind the API only to its Tailscale address and include all controller names and addresses in its certificate SANs. Workers need Internet egress for registries and Tailscale coordination.
 
-| Layer | Classless Inter-Domain Routing (CIDR) range or interface | Purpose |
-| --- | --- | --- |
-| Node underlay | `tailscale0`, `100.64.0.0/10` | Carries Secure Shell (SSH), etcd, the Kubernetes application programming interface (API), kubelet, and Virtual Extensible LAN (VXLAN) traffic |
-| Pod network | `10.244.0.0/16` | Assigns one `/24` range to each worker through Cilium |
-| Service network | `10.96.0.0/12` | Assigns virtual Kubernetes Service addresses |
+[![Lab architecture](architecture/lab-architecture.svg)](architecture/lab-architecture.svg)
 
-Do not advertise the Pod or Service CIDR through a Tailscale subnet route. Tailnet clients access services through Tailscale identities instead.
-
-## Architecture requirements
-
-Keep these requirements true throughout the cluster lifecycle:
-
-- Every host has a unique, stable hostname and Tailscale IPv4 address
-- Every host uses the default Tailscale listener configuration
-- Every host remains in one tailnet with policy-authorized peer connectivity
-- `privateAddress` and `privateInterface` select `tailscale0` for k0s traffic
-- `api.onlyBindToAddress: true` excludes iximiuz Labs `172.16.0.x` addresses
-- Every controller name and Tailscale Internet Protocol (IP) address appears in the certificate Subject Alternative Name (SAN) list
-- Pod, Service, playground local area network (LAN), and routed CIDR ranges do not overlap
-- Cilium uses VXLAN because Tailscale does not route the Pod CIDR
-- Workers retain Internet egress for registries and Tailscale coordination
-
-Controllers do not run workloads. `kubectl get nodes` lists five workers. Use `k0s status` and `k0s etcd member-list` to inspect controllers.
-
-- [Lab architecture](architecture/lab-architecture.svg): hosts, cluster components, and network boundaries
-- [Bootstrap journey](architecture/bootstrap-journey.svg): ordered deployment sequence
-- [Network data paths](architecture/network-data-paths.svg): node, Pod, Service, and egress packet flows
-- [Private Hubble HTTPS architecture](architecture/hubble-private-https.svg): service and certificate ownership
-- [DNS-01 issuance sequence](architecture/hubble-dns01.svg): certificate provisioning
-
-The [diagram catalog](../diagrams.md#kubernetes-and-secrets) links all editable Excalidraw sources, including API access, Echo, monitoring, and secrets. Click a preview to view it at full size.
-
-[![k0s lab architecture](architecture/lab-architecture.svg)](architecture/lab-architecture.svg)
-
-[![k0s bootstrap journey](architecture/bootstrap-journey.svg)](architecture/bootstrap-journey.svg)
-
-## Network data paths
-
-The diagram uses one representative source worker and one destination worker. The same stages apply to every pair among the five workers. Controllers run no workload Pods.
-
-[![Kubernetes network data paths](architecture/network-data-paths.svg)](architecture/network-data-paths.svg)
-
-| Flow | Forward data path | Address and encapsulation behavior |
-| --- | --- | --- |
-| Node to node | Host process → Linux routing → `tailscale0` → peer `tailscale0` → destination host process | Uses `100.64.0.0/10` node addresses. Tailscale encrypts with WireGuard over a direct peer path. |
-| Controller to controller | Controller service → `tailscale0` → peer controller | Kubernetes control traffic uses TCP `6443`; etcd client traffic uses TCP `2379`, and etcd peer quorum uses TCP `2380`. |
-| Worker to controller | kubelet, Cilium, or another worker component → worker-local Envoy `127.0.0.1:7443` → selected controller `100.x:6443` over `tailscale0` | k0s node-local load balancing retries healthy controllers. It provides in-cluster API availability, not an external virtual IP. |
-| Pod to same node | Pod `eth0` → host-side veth → source Cilium eBPF policy and routing → destination endpoint eBPF policy → destination veth | The packet keeps Pod IP addresses and never enters `cilium_vxlan` or `tailscale0`. |
-| Pod to another node | Pod `eth0` → veth eBPF → `cilium_vxlan` encapsulation → UDP `8472` with remote `100.x` node destination → `tailscale0` → remote VXLAN decapsulation → ingress policy → destination veth | Inner source and destination remain `10.244.x.y`. VXLAN adds 50 bytes; Tailscale encrypts the outer node packet. Cilium MTU `1230` fits inside `tailscale0` MTU `1280`. |
-| Pod to node process | Pod `eth0` → veth eBPF → host routing → local node socket, or VXLAN/Tailscale first when the node is remote | Cilium applies endpoint policy before host delivery. Host-network traffic is outside the Pod veth path. |
-| Pod to ClusterIP Service | Pod → veth eBPF Service lookup → selected backend Pod → same-node or cross-node Pod path | `10.96.0.0/12` is virtual and is never routed through Tailscale. With `socketLB.hostNamespaceOnly: true`, Pod namespaces use the tc eBPF load balancer on the veth. |
-| Tailnet client to Kubernetes API | Client → Tailscale Service HTTPS `443` → one API ProxyGroup Pod → API server `6443` | In auth mode, the proxy derives impersonation headers from Tailscale identity; Kubernetes RBAC makes the authorization decision. The direct client-certificate context remains the recovery path. |
-| Tailnet client to NodePort | Client → node `100.x:NodePort` on `tailscale0` → Cilium eBPF Service lookup → local or remote backend | `nodePort.directRoutingDevice: tailscale0` selects the ingress device. The default Cilium load-balancer mode is SNAT; remote backends then use the cross-node path. |
-| Pod to Internet | Pod → veth eBPF policy → Linux route → BPF masquerade on `eth0` → Internet | Cilium changes the source Pod IP to the worker `eth0` address. The reply is reverse-translated through BPF connection tracking and delivered to the Pod. |
-| Pod DNS lookup | Pod → CoreDNS ClusterIP → Cilium Service lookup → selected CoreDNS Pod | Backend delivery follows the same-node or cross-node Pod path. No Layer 7 DNS proxy is in the path unless a Cilium DNS policy requires it. |
-
-Reply packets traverse the corresponding stages in reverse. Cilium connection tracking restores Service and masquerade translations; a cross-node reply is independently VXLAN-encapsulated and WireGuard-encrypted between the two worker Tailscale addresses.
-
-Do not advertise `10.244.0.0/16` or `10.96.0.0/12` as Tailscale subnet routes. Cilium owns those ranges, while Tailscale carries only the node underlay and explicitly exposed Tailscale Services.
+See the [bootstrap sequence](architecture/bootstrap-journey.svg), [packet paths](architecture/network-data-paths.svg), and [diagram catalog](../diagrams.md#kubernetes-and-secrets).
 
 ## Current versions
 
-Test upgrades in a fresh playground before changing a shared cluster.
+Versions deployed to the two existing playgrounds on **2026-11-28**. [Live verification](#latest-maintenance)
 
-| Component | Version |
+| Component | Target |
 | --- | --- |
-| k0sctl | `v0.33.1` |
-| k0s and Kubernetes | `v1.36.4+k0s.1` |
-| Cilium | `v1.20.4` |
-| Tailscale clients | `1.104.2` |
-| Tailscale Kubernetes Operator | chart and operator `1.104.2` |
+| k0s (includes Kubernetes) | `v1.37.2+k0s.1` |
+| Cilium and Hubble | Cilium and Relay `1.20.5`, Hubble UI and backend `0.13.7` |
+| Tailscale nodes, operator, ingress and API proxies | `1.104.7` |
 | cert-manager | `v1.21.3` |
-| ingress-nginx | chart `4.15.1`, controller `v1.15.1` |
-| Envoy Gateway | `v1.9.2`, Envoy Proxy `v1.39.5` |
-| ExternalDNS | chart `1.23.0`, controller `v0.24.0` |
+| ingress-nginx | chart `4.15.1`, controller `v1.15.1` (final release) |
+| Envoy Gateway | `v1.10.0`, Envoy Proxy `v1.40.2`, bundled Gateway API CRDs `v1.6.1` |
+| ExternalDNS | chart `1.24.0`, controller `v0.24.0` |
 | Echo Server | `0.9.2` |
-| kube-prometheus-stack | chart `92.11.0`, Prometheus Operator `v0.94.2` |
-| Prometheus | `v3.15.1` |
-| Grafana | `13.2.4` |
-| Alertmanager | `v0.34.1` |
+| kube-prometheus-stack | chart `94.2.0`, Prometheus Operator `v0.95.2`, Prometheus `v3.16.0`, Grafana `13.3.2`, Alertmanager `v0.35.1` |
 | Sonobuoy | `v0.57.5` |
 
-The repository pins client tools in [`../../mise.toml`](../../mise.toml). The ExternalDNS and monitoring values files pin controller, Prometheus, and config-reloader patches newer than their charts' defaults. Both EnvoyProxy manifests pin the latest security patch in Envoy Gateway's supported Envoy 1.39 series.
+The playground manifests install Tailscale from its stable Debian channel on startup. The Cilium chart bundles Hubble UI 0.13.6, so the [Cilium values](cilium-values.yaml) pin both 0.13.7 images by digest. Local tools, including kubectl and k0sctl, are pinned in [mise.toml](../../mise.toml).
+
+Hubble HTTPS still uses the retired ingress-nginx controller. Its published test matrix ends at Kubernetes 1.35. Verify that endpoint on a fresh playground before upgrading a shared cluster. [Upstream support matrix](https://github.com/kubernetes/ingress-nginx/blob/controller-v1.15.1/README.md#supported-versions-table)
 
 ## Prerequisites
 
@@ -137,13 +82,10 @@ Follow Steps 1 through 10 in order for a new deployment. For later changes, use 
 
 ### Step 1: Prepare the control host
 
-Install the pinned tools, validate the enrollment playbook, and run the address-updater tests from the repository root. Run all Ansible commands below from this directory:
+Run these commands from the repository root.
 
 ```bash
 mise install
-mise ls --local
-ansible-playbook --version
-ansible-lint --version
 ansible-lint \
   ansible/tailscale.yml \
   ansible/roles/tailscale_enrollment
@@ -154,10 +96,6 @@ uv sync --locked
 uv run --locked python -m unittest \
   scripts/test_update_k0s_tailscale_ips.py -v
 ```
-
-**Expected result:** Both Ansible version commands succeed, the enrollment playbook passes lint and syntax checks, and the address-updater tests pass.
-
-**If it fails:** Resolve missing tool versions or Python dependencies before continuing. Do not bootstrap with an untested updater.
 
 ### Step 2: Configure the tailnet policy
 
@@ -181,7 +119,7 @@ The shared policy retains `tag:lab` and Tailscale SSH rules for Incus. Kubernete
 
 ### Step 3: Enroll every playground machine
 
-Use the shared enrollment workflow with both current playground run IDs:
+Enroll the eight hosts using the two current playground run IDs.
 
 ```bash
 ansible-playbook \
@@ -195,7 +133,7 @@ The role decrypts only `tailscale.access_token`, which must belong to a tailnet 
 
 For the Kubernetes inventory, the role runs `tailscale up --auth-key=file:/run/tailscale-auth-key` with no other options. Incus retains tagged enrollment and Tailscale SSH. If enrollment is interrupted, revoke the temporary key and remove `/run/tailscale-auth-key` from all eight hosts before retrying.
 
-Plain `tailscale up` does not enable Tailscale SSH. Verify ordinary OpenSSH administrator access over each node's Tailscale address before running `k0sctl`. Use `labctl` to configure SSH access if needed.
+Verify root OpenSSH access over each node's Tailscale address. If a resumed host rejects the playground key, connect once with `labctl ssh RUN_ID --machine HOST --user root -- hostname`. Verify the hostname, then test `ssh -i ~/.ssh/iximiuz_labs_user root@HOST hostname`. Make the same key available to k0sctl through your SSH agent or the host's `ssh.keyPath` in a private config copy.
 
 If this tailnet previously contained machines with the same hostnames, remove those stale device records before enrollment. Duplicate names receive suffixed MagicDNS names such as `node-01-1`, and the address updater intentionally rejects duplicate hostnames. Delete only records confirmed offline and belonging to destroyed playground sessions; never remove a live or unrelated device to make validation pass. Allow MagicDNS to converge before reusing canonical names.
 
@@ -407,7 +345,7 @@ Install Cilium with the checked-in values:
 
 ```bash
 cilium install \
-  --version 1.20.4 \
+  --version 1.20.5 \
   --values docs/k0s/cilium-values.yaml
 cilium status --wait
 ```
@@ -472,7 +410,7 @@ Inspect the effective MTU and peer path:
 ssh root@node-01 ip -d link show tailscale0
 ssh root@node-01 ip -d link show cilium_vxlan
 kubectl -n kube-system exec daemonset/cilium -- \
-  cilium-dbg status --verbose | grep -i mtu
+  cilium-dbg shell -- db/show mtu
 ssh root@node-01 tailscale ping node-02
 ```
 
@@ -497,81 +435,36 @@ Confirm the cross-playground worker paths remain direct with repeated probes:
 Every response must report a public `IP:port` endpoint. Treat any DERP response
 or failure to establish a direct connection as a failed underlay check.
 
-**Expected result:** Five workers are `Ready`. System Pods run, kube-proxy is absent, `tailscale0` reports MTU `1280`, and Cilium routes report MTU `1230`.
+**Expected result:** Five workers are `Ready`, system Pods run, and kube-proxy is absent. With `tailscale0` at `1280` and the Cilium Helm MTU at `1230`, Cilium reports `DeviceMTU 1230` and IPv4 `RouteMTU 1180` for VXLAN.
 
 **If it fails:** Run cleanup, retain the JUnit file, and use the troubleshooting table before changing configuration.
 
 ### Step 10: Run Kubernetes conformance tests
 
-Install Sonobuoy for end-to-end (e2e) tests without changing repository pins:
-
-```bash
-mise install sonobuoy@0.57.5
-mise exec sonobuoy@0.57.5 -- sonobuoy version
-```
-
-After bootstrap, run Sonobuoy's `quick` mode to validate the harness:
+Use `quick` after bootstrap. Before a Kubernetes or Cilium upgrade, set `mode=non-disruptive-conformance` (about two hours). Reserve `certified-conformance` for an empty, backed-up cluster with an outage window.
 
 ```bash
 (
   set -euo pipefail
-  context=tailscale-k0s
-  trap 'mise exec sonobuoy@0.57.5 -- sonobuoy \
-    --context "$context" delete --wait' EXIT
+  mode=quick
+  mise install sonobuoy@0.57.5
+  sonobuoy=(mise exec sonobuoy@0.57.5 -- sonobuoy)
+  cleanup=(delete --wait)
+  if [[ $mode != quick ]]; then cleanup+=(--all); fi
+  trap '"${sonobuoy[@]}" --context tailscale-k0s "${cleanup[@]}"' EXIT
 
-  mise exec sonobuoy@0.57.5 -- sonobuoy \
-    --context "$context" run --mode quick --wait
-  results=$(mise exec sonobuoy@0.57.5 -- sonobuoy \
-    --context "$context" retrieve /tmp)
-  mise exec sonobuoy@0.57.5 -- sonobuoy results "$results"
-)
-```
-
-Before a Kubernetes, k0s, or Cilium upgrade, run the non-disruptive profile. This lab completes it in about two hours:
-
-```bash
-(
-  set -euo pipefail
-  context=tailscale-k0s
-  trap 'mise exec sonobuoy@0.57.5 -- sonobuoy \
-    --context "$context" delete --all --wait' EXIT
-
-  mise exec sonobuoy@0.57.5 -- sonobuoy \
-    --context "$context" run \
-    --mode non-disruptive-conformance --wait
-  results=$(mise exec sonobuoy@0.57.5 -- sonobuoy \
-    --context "$context" retrieve /tmp)
-  mise exec sonobuoy@0.57.5 -- sonobuoy results "$results"
-)
-```
-
-Run certification only on an empty cluster with backups and an outage window:
-
-```bash
-(
-  set -euo pipefail
-  context=tailscale-k0s
-  trap 'mise exec sonobuoy@0.57.5 -- sonobuoy \
-    --context "$context" delete --all --wait' EXIT
-
-  mise exec sonobuoy@0.57.5 -- sonobuoy \
-    --context "$context" run --mode certified-conformance --wait
-  results=$(mise exec sonobuoy@0.57.5 -- sonobuoy \
-    --context "$context" retrieve /tmp)
+  "${sonobuoy[@]}" --context tailscale-k0s run --mode "$mode" --wait
+  results=$("${sonobuoy[@]}" --context tailscale-k0s retrieve /tmp)
   sha256sum "$results"
-  mise exec sonobuoy@0.57.5 -- sonobuoy results "$results"
+  "${sonobuoy[@]}" results "$results"
 )
 ```
 
-Check the [latest maintenance results](#latest-maintenance) before treating this cluster as conformant.
-
-**Expected result:** The selected profile reports zero failed e2e tests and five passing log plugins.
-
-**If it fails:** Preserve the archive and inspect every failure. A passing isolated rerun does not replace the failed full-run result.
+Retain the archive. Check for zero failed e2e tests and five passing log plugins. A quick run checks the harness. Use the certified profile for certification results. See the [last live results](#latest-maintenance).
 
 ## Optional services
 
-Install only the services your environment needs. Complete the core deployment and verification first.
+Install only the services your environment needs. Complete the core deployment first.
 
 The procedures are cumulative. Identity-based API access installs the Tailscale
 operator. Hubble HTTPS adds the shared ingress ProxyGroup, cert-manager, and
@@ -649,29 +542,19 @@ Install the operator:
 helm upgrade --install tailscale-operator \
   tailscale-operator \
   --repo https://pkgs.tailscale.com/helmcharts \
-  --version 1.104.2 \
+  --version 1.104.7 \
   --namespace tailscale \
+  --kube-context tailscale-k0s \
   --set-string apiServerProxyConfig.allowImpersonation=true \
   --wait
 kubectl --context tailscale-k0s -n tailscale \
   rollout status deployment/operator --timeout=5m
 ```
 
-Create a two-replica API proxy:
+Apply the two-replica API proxy. Its ProxyClass pins the API proxy image, which the operator versions separately from ingress proxies.
 
 ```bash
-kubectl --context tailscale-k0s apply -f - <<'YAML'
-apiVersion: tailscale.com/v1alpha1
-kind: ProxyGroup
-metadata:
-  name: lab-k0s
-spec:
-  type: kube-apiserver
-  replicas: 2
-  kubeAPIServer:
-    mode: auth
-    hostname: lab-k0s
-YAML
+kubectl --context tailscale-k0s apply -f docs/k0s/api-proxygroup.yaml
 
 kubectl --context tailscale-k0s wait proxygroup/lab-k0s \
   --for=condition=ProxyGroupReady=true \
@@ -680,89 +563,9 @@ kubectl --context tailscale-k0s wait proxygroup/lab-k0s \
 
 The URL follows `https://lab-k0s.tailnet_dns_name.ts.net`.
 
-#### Understand identity impersonation
+The proxy authenticates the tailnet caller, then impersonates that identity at the API server. Tailnet grants control access to port 443. Kubernetes RBAC decides which resources the caller can use. Keep `apiServerProxyConfig.allowImpersonation=true` on every operator upgrade. [Identity and RBAC diagram](architecture/api-impersonation.svg)
 
-The API proxy in `auth` mode converts a Tailscale identity into a Kubernetes identity. It does not issue each tailnet user a Kubernetes client certificate, and reaching the proxy does not grant Kubernetes permissions.
-
-[![Tailscale identity to Kubernetes RBAC](architecture/api-impersonation.svg)](architecture/api-impersonation.svg)
-
-The [impersonation diagram](architecture/api-impersonation.svg) separates tailnet access, proxy impersonation rights, and resource authorization into three numbered checks.
-
-Each request crosses three independent authorization boundaries:
-
-1. Tailscale authenticates the calling user or tagged device. Tailnet grants decide whether that identity can reach the proxy on HTTPS port `443`.
-2. The ProxyGroup authenticates to the Kubernetes API with its own workload credential and forwards `Impersonate-User` and, when applicable, `Impersonate-Group` headers. Kubernetes verifies that the ProxyGroup may impersonate those identity categories.
-3. Kubernetes evaluates the requested verb and resource as the impersonated user and groups. A matching `RoleBinding` or `ClusterRoleBinding` permits the operation; otherwise the API returns `403 Forbidden`.
-
-The request therefore carries two identities:
-
-| Identity | Meaning | Authorization purpose |
-| --- | --- | --- |
-| ProxyGroup transport identity | The proxy workload that authenticated to the API server | Must be allowed to impersonate users and groups |
-| Effective identity | The Tailscale user, device, and mapped groups in the impersonation headers | Must be allowed to perform the requested Kubernetes operation |
-
-The Helm value `apiServerProxyConfig.allowImpersonation=true` provisions the operator RBAC for the first Kubernetes check. It does not grant the effective user access to resources. The later `tailscale-lab-k0s-admin` binding grants the owner’s Tailscale login its Kubernetes role.
-
-The proxy derives headers from the caller:
-
-| Tailscale caller | `Impersonate-User` | `Impersonate-Group` |
-| --- | --- | --- |
-| User-owned device | Tailscale login, such as `alice@example.com` | Groups supplied by matching Tailscale Kubernetes capability grants, when configured |
-| Tagged device | Device fully qualified domain name (FQDN) | Groups supplied by matching capability grants; without those grants, the device tags are used as groups |
-
-This lab currently binds the owner login directly as a Kubernetes user. The checked-in tailnet policy grants network access to `tag:k8s` but does not map a Tailscale group to a Kubernetes group. For shared access, prefer a purpose-specific group such as `tailnet-readers`, map it with a Tailscale Kubernetes capability grant, and bind that group to `view` or a namespace-scoped role. Do not map routine users to `system:masters`.
-
-Verify the effective identity and authorization result through the proxy context:
-
-```bash
-proxy_context=$(kubectl config get-contexts -o name | \
-  grep '^lab-k0s\..*\.ts\.net$')
-kubectl --context "$proxy_context" auth whoami
-kubectl --context "$proxy_context" auth can-i get pods --all-namespaces
-```
-
-Keep the direct `tailscale-k0s` context separate. It uses a privileged Kubernetes client certificate rather than Tailscale impersonation and remains the recovery path.
-
-If readiness stalls, inspect the advertised Service:
-
-```bash
-kubectl --context tailscale-k0s get proxygroup lab-k0s -o jsonpath='\
-{range .status.conditions[*]}{.type}{"="}{.status}{": "}\
-{.message}{"\n"}{end}'
-```
-
-The exact `svc:lab-k0s` auto-approver should approve both backends. Reconcile both exact backend approvals through the API as an idempotent check:
-
-```bash
-(
-  set -euo pipefail
-  token=$(sops decrypt --extract \
-    '["tailscale"]["access_token"]' secrets/lab.sops.yaml)
-  trap 'unset token' EXIT
-  api='https://api.tailscale.com/api/v2/tailnet/-/services'
-  hosts=$(curl --fail-with-body --silent --show-error \
-    -H "Authorization: Bearer $token" \
-    "$api/svc%3Alab-k0s/devices")
-  node_ids_json=$(jq -cer '
-    if (.hosts | length) == 2 and
-       all(.hosts[]; .nodeId | type == "string" and length > 0)
-    then [.hosts[].nodeId]
-    else error("expected exactly two API proxy backends") end
-  ' <<<"$hosts")
-  while IFS= read -r node_id; do
-    curl --fail-with-body --silent --show-error \
-      --request POST \
-      -H "Authorization: Bearer $token" \
-      -H 'Content-Type: application/json' \
-      --data '{"approved":true}' \
-      "$api/svc%3Alab-k0s/device/${node_id}/approved" >/dev/null
-  done < <(jq -r '.[]' <<<"$node_ids_json")
-)
-```
-
-Rotate or revoke the owner-scoped API token after all optional-service
-approvals and teardown operations that need it are complete. Tailscale API
-tokens expire within 90 days.
+In the Tailscale Services console, verify that both backends for `svc:lab-k0s` are approved under the exact Service approver in the checked-in policy. If a backend is pending, confirm it belongs to the API ProxyGroup before approving it.
 
 Grant the owner administrator access without printing the identity:
 
@@ -808,22 +611,7 @@ Hubble Relay and Hubble UI are enabled by [`cilium-values.yaml`](cilium-values.y
 
 [![Private Hubble UI HTTPS architecture](architecture/hubble-private-https.svg)](architecture/hubble-private-https.svg)
 
-The request and certificate paths are separate. Cloudflare hosts the public DNS records for the custom hostname and ACME validation but does not proxy Hubble UI traffic. The DNS-only `A` record returns a private Tailscale address. A policy-authorized tailnet client connects through the Tailscale Service to ingress-nginx, which terminates TLS and forwards HTTP to Cilium's `hubble-ui` Service.
-
-#### How ingress-nginx and its load balancer are provisioned
-
-This deployment separates the ingress controller from its external entry point:
-
-| Resource | Owner and effect |
-| --- | --- |
-| ingress-nginx Helm release | Installs `IngressClass/nginx`, the controller `Deployment`, admission webhook, RBAC, and controller `ConfigMap`. `controller.service.enabled=false` prevents the chart from creating its usual public-facing Service. |
-| `Ingress/hubble-ui` | Declares host and path routing. The controller resolves the `hubble-ui` endpoints, reads `Secret/hubble-ui-tls`, and renders the NGINX configuration. |
-| `ProxyGroup/lab-ingress` | Maintains two shared ingress proxy Pods. |
-| `Service/ingress-nginx/hubble-ui-tailscale` | Selects the ingress-nginx controller, uses `type: LoadBalancer` and `loadBalancerClass: tailscale`, and attaches to the ProxyGroup. The Tailscale operator creates `svc:hubble-ui`; both proxy replicas advertise its stable `100.x` virtual IP. |
-
-A request reaches either ProxyGroup replica on port 80 or 443. Kubernetes routes it through the Service ClusterIP to ingress-nginx, which terminates TLS, matches the Ingress host and path, and connects to a Hubble UI endpoint.
-
-The `LoadBalancer` Service represents desired state rather than an external appliance. Both shared ProxyGroup replicas advertise its Tailscale Service virtual IP. Removing the Service removes its routing and advertisement without removing the shared proxies. Changing the Ingress changes only NGINX routing.
+The DNS-only Cloudflare record points to the private Tailscale Service. Both replicas of `ProxyGroup/lab-ingress` advertise it. The `hubble-ui-tailscale` LoadBalancer selects ingress-nginx, which terminates TLS and routes to Cilium's `hubble-ui` Service. Keep the chart's own external Service disabled.
 
 ```bash
 helm upgrade --install cert-manager \
@@ -902,59 +690,14 @@ kubectl --context tailscale-k0s -n ingress-nginx \
   --timeout=5m
 ```
 
-Create the DNS-only Cloudflare `A` record from the assigned Tailscale Service address. This record is managed manually because ExternalDNS is installed later for Gateway API routes:
+In the Cloudflare `canhdinh.com` zone, create or update the single `A` record for `hubble-ui.playground.canhdinh.com`. Set it to **DNS only** with TTL **Auto**. Use the `100.x` address printed below. ExternalDNS manages the Gateway routes separately.
 
 ```bash
-(
-  set -euo pipefail
-  token=$(sops decrypt --extract \
-    '["cloudflare"]["cert_manager_api_token"]' \
-    secrets/lab.sops.yaml)
-  service_ip=$(kubectl --context tailscale-k0s \
-    -n ingress-nginx get service hubble-ui-tailscale \
-    -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-  trap 'unset token service_ip' EXIT
-  zone_id=2185aa72445518dc56956cc797c7786a
-  record_name=hubble-ui.playground.canhdinh.com
-  api="https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records"
-  record_id=$(curl --fail-with-body --silent --show-error \
-    -H "Authorization: Bearer $token" \
-    --get --data-urlencode "type=A" \
-    --data-urlencode "name=$record_name" "$api" | jq -er '
-      if (.result | length) <= 1 then .result[0].id // ""
-      else error("multiple Hubble A records exist") end
-    ')
-  body=$(jq -nc --arg name "$record_name" --arg content "$service_ip" '{
-    type: "A",
-    name: $name,
-    content: $content,
-    ttl: 1,
-    proxied: false,
-    comment: "Private Hubble UI via Tailscale"
-  }')
-  if [[ -n $record_id ]]; then
-    method=PUT
-    url="$api/$record_id"
-  else
-    method=POST
-    url=$api
-  fi
-  curl --fail-with-body --silent --show-error \
-    --request "$method" \
-    -H "Authorization: Bearer $token" \
-    -H 'Content-Type: application/json' \
-    --data "$body" "$url" >/dev/null
-
-  for attempt in {1..24}; do
-    [[ $(dig +short "$record_name" A) == "$service_ip" ]] && exit 0
-    sleep 5
-  done
-  printf 'DNS did not converge to %s within 120s.\n' "$service_ip" >&2
-  exit 1
-)
+kubectl --context tailscale-k0s -n ingress-nginx get service hubble-ui-tailscale \
+  -o jsonpath='{.status.loadBalancer.ingress[0].ip}{"\n"}'
 ```
 
-The Tailscale operator preserves the `hubble-ui` endpoint and stable `100.x` Service address while routing ports `80` and `443` to ingress-nginx. Cloudflare's public reverse proxy cannot reach a tailnet-only `100.64.0.0/10` origin. DNS-01 creates temporary `_acme-challenge` TXT records without making the application public.
+Wait until the DNS answer matches that address. cert-manager uses temporary DNS-01 TXT records to obtain and renew the certificate.
 
 Verify certificate identity, redirect behavior, and private HTTPS access from a tailnet client:
 
@@ -983,29 +726,14 @@ Deploy Envoy Gateway as the Gateway API implementation, expose its managed Envoy
 
 [![Echo Server private Gateway API architecture](architecture/echo-gateway-api.svg)](architecture/echo-gateway-api.svg)
 
-#### How Envoy Gateway and its load balancer are provisioned
-
-Gateway API separates infrastructure selection, listener configuration, and application routing:
-
-| Resource | Owner and effect |
-| --- | --- |
-| Envoy Gateway Helm release | Installs the Gateway API and Envoy Gateway CRDs and controller. |
-| `GatewayClass/tailscale` and `EnvoyProxy/tailscale-proxy` | Select Envoy Gateway and require a managed `LoadBalancer` Service with `loadBalancerClass: tailscale` and hostname `gateway-envoy`. |
-| `Gateway/echo` and `HTTPRoute/echo` | Define the HTTPS listener, TLS Secret, same-namespace route policy, and `/` backend at `Service/echo-server:80`. |
-| Envoy Gateway controller | Creates the Envoy `Deployment` and Service in `envoy-gateway-system`, then translates the Gateway and route into xDS configuration. It also copies the Service address into `Gateway.status.addresses`. |
-| Tailscale operator | Attaches the generated Service to `ProxyGroup/lab-ingress`, creates `svc:gateway-envoy`, and configures both shared replicas to advertise its `100.x` virtual IP. |
-| cert-manager and ExternalDNS | Maintain the listener's TLS Secret and DNS-only Cloudflare record. |
-
-A client resolves the custom hostname to the private `100.x` address and reaches either ProxyGroup replica. The request crosses the generated Service to an Envoy Pod, which terminates TLS and follows the `HTTPRoute` to Echo Server.
-
-Unlike the ingress-nginx deployment, the Envoy data-plane Deployment and LoadBalancer Service are generated resources. Change the `Gateway`, `HTTPRoute`, or referenced `EnvoyProxy`; do not hand-edit the generated `envoy-echo-*` resources because the Envoy Gateway controller will reconcile them back to declared state.
+The `tailscale` GatewayClass references the lab's EnvoyProxy. Envoy Gateway creates the data-plane Deployment and LoadBalancer Service. The Tailscale operator attaches that Service to `lab-ingress` and advertises `svc:gateway-envoy`. Edit the checked-in Gateway, HTTPRoute, and EnvoyProxy to change routing.
 
 Install the pinned Envoy Gateway release. Its chart installs the Gateway API and Envoy Gateway CRDs before starting the controller:
 
 ```bash
 helm upgrade --install envoy-gateway \
   oci://docker.io/envoyproxy/gateway-helm \
-  --version v1.9.2 \
+  --version v1.10.0 \
   --namespace envoy-gateway-system \
   --create-namespace \
   --kube-context tailscale-k0s \
@@ -1093,7 +821,7 @@ Install ExternalDNS with a `sync` policy, a route and Gateway label filter, a un
 helm upgrade --install external-dns \
   external-dns \
   --repo https://kubernetes-sigs.github.io/external-dns \
-  --version 1.23.0 \
+  --version 1.24.0 \
   --namespace external-dns \
   --values docs/k0s/external-dns-values.yaml \
   --kube-context tailscale-k0s \
@@ -1148,13 +876,7 @@ openssl s_client \
 
 **Expected result:** ExternalDNS creates a DNS-only `A` record containing the Gateway's private `100.x` Tailscale address, cert-manager obtains an ECDSA certificate through Cloudflare DNS-01, the `HTTPRoute` is accepted, and HTTPS returns `"gateway-api"` from Echo Server. Cloudflare never proxies application traffic.
 
-**Client IP limitation:** Echo Server does not see the tailnet client's `100.x` address with this topology. The selected ProxyGroup Pod forwards the connection to Envoy, so Envoy receives the proxy Pod IP and writes that address to `X-Forwarded-For` and `X-Envoy-External-Address`. The generated Envoy Service uses `externalTrafficPolicy: Cluster` so either shared ProxyGroup replica can reach the Envoy Pod on another node. This does not preserve an address across the separate Tailscale proxy hop.
-
-Track the missing source-address handoff in [tailscale/tailscale#11024](https://github.com/tailscale/tailscale/issues/11024), with the related proxy implementation work in [tailscale/tailscale#14531](https://github.com/tailscale/tailscale/issues/14531).
-
-Keep the current configuration unless you change the topology. Do not trust an incoming `X-Forwarded-For` header with `ClientTrafficPolicy.clientIPDetection` because clients can supply that header. Do not require PROXY protocol on Envoy: the Tailscale LoadBalancer proxy does not emit a PROXY header, so Envoy would reset the connections. Optional PROXY protocol does not restore the client address or provide a safe trust boundary. To preserve a trustworthy client IP, place Tailscale in Envoy's network namespace or add a trusted frontend that emits PROXY protocol.
-
-For the downstream trust model, follow [envoyproxy/gateway#8542](https://github.com/envoyproxy/gateway/issues/8542) and [envoyproxy/gateway#7825](https://github.com/envoyproxy/gateway/issues/7825). Envoy Gateway's separate transparent-source forwarding proposal is tracked in [envoyproxy/gateway#3359](https://github.com/envoyproxy/gateway/issues/3359), but it cannot reconstruct an address already replaced by the Tailscale proxy.
+Envoy sees the Tailscale proxy Pod as its TCP peer. Keep `externalTrafficPolicy: Cluster` so either proxy can reach the backend. Treat client-supplied forwarding headers as untrusted. The proxy does not emit PROXY protocol. [Tailscale source-address tracking](https://github.com/tailscale/tailscale/issues/11024)
 
 **If it fails:** Check Gateway and `HTTPRoute` conditions first, then inspect the Envoy Gateway, Tailscale operator, ExternalDNS, and cert-manager logs. Confirm both Cloudflare tokens are limited to the expected zone, the Gateway address is present, the DNS record is not proxied, and tailnet grants permit clients to reach `gateway-envoy` on TCP `443`.
 
@@ -1182,7 +904,7 @@ Install the pinned chart and wait for its controllers and workloads:
 helm upgrade --install monitoring \
   kube-prometheus-stack \
   --repo https://prometheus-community.github.io/helm-charts \
-  --version 92.11.0 \
+  --version 94.2.0 \
   --namespace monitoring \
   --create-namespace \
   --values docs/k0s/kube-prometheus-stack-values.yaml \
@@ -1235,71 +957,20 @@ done
 [[ $records == "$monitoring_ip" ]]
 ```
 
-The exact `svc:monitoring-gateway` auto-approver in [`tailnet-policy.hujson`](tailnet-policy.hujson) should approve both ProxyGroup backends. Reconcile both exact backend approvals through the API because the admin console can retain a pending approval even after the Kubernetes Service reports Ready:
-
-```bash
-(
-  set -euo pipefail
-  token=$(sops decrypt --extract \
-    '["tailscale"]["access_token"]' secrets/lab.sops.yaml)
-  trap 'unset token' EXIT
-  api='https://api.tailscale.com/api/v2/tailnet/-/services'
-  hosts=$(curl --fail-with-body --silent --show-error \
-    -H "Authorization: Bearer $token" \
-    "$api/svc%3Amonitoring-gateway/devices")
-  node_ids_json=$(jq -cer '
-    if (.hosts | length) == 2 and
-       all(.hosts[]; .nodeId | type == "string" and length > 0)
-    then [.hosts[].nodeId]
-    else error("expected exactly two monitoring backends") end
-  ' <<<"$hosts")
-  while IFS= read -r node_id; do
-    curl --fail-with-body --silent --show-error \
-      --request POST \
-      -H "Authorization: Bearer $token" \
-      -H 'Content-Type: application/json' \
-      --data '{"approved":true}' \
-      "$api/svc%3Amonitoring-gateway/device/${node_id}/approved" \
-      >/dev/null
-  done < <(jq -r '.[]' <<<"$node_ids_json")
-
-  refreshed=$(curl --fail-with-body --silent --show-error \
-    -H "Authorization: Bearer $token" \
-    "$api/svc%3Amonitoring-gateway/devices")
-  jq -e --argjson expected "$node_ids_json" '
-    [.hosts[].nodeId] | sort == ($expected | sort)
-  ' <<<"$refreshed" >/dev/null
-)
-```
-
-Rotate or revoke the owner-scoped API token after use.
-
-Retrieve the generated Grafana administrator password without printing it to shell history:
-
-```bash
-kubectl --context tailscale-k0s -n monitoring \
-  get secret monitoring-grafana \
-  -o jsonpath='{.data.admin-password}' | base64 --decode
-printf '\n'
-```
+In the Tailscale Services console, confirm both backends for `svc:monitoring-gateway` belong to `lab-ingress` and are approved, even when Kubernetes reports the Service ready. The exact Service approver is in [tailnet-policy.hujson](tailnet-policy.hujson).
 
 Create or reconcile the API-managed Kubernetes command-center dashboard from the checked-in definition. A temporary curl configuration keeps the generated password out of command arguments, shell history, and tracked files:
 
 ```bash
 (
   set -euo pipefail
-  password=$(kubectl --context tailscale-k0s -n monitoring \
-    get secret monitoring-grafana \
-    -o jsonpath='{.data.admin-password}' | base64 --decode)
   payload=$(mktemp)
   curl_config=$(mktemp)
-  trap 'unset password; rm -f "$payload" "$curl_config"' EXIT
+  trap 'rm -f "$payload" "$curl_config"' EXIT
   chmod 600 "$payload" "$curl_config"
 
-  jq -Rrn --arg credentials "admin:$password" '
-    "user = " + ($credentials | @json)
-  ' >"$curl_config"
-  unset password
+  kubectl --context tailscale-k0s -n monitoring get secret monitoring-grafana -o json |
+    jq -er '"user = " + (("admin:" + (.data["admin-password"] | @base64d)) | @json)' >"$curl_config"
 
   jq '{
     dashboard: .,
@@ -1347,7 +1018,7 @@ Complete every core check before recording a successful cluster deployment:
 - [ ] Cilium, CoreDNS, Hubble, node-local load balancing, and konnectivity Pods run
 - [ ] The kube-proxy DaemonSet does not exist
 - [ ] Focused Cilium connectivity tests pass and cleanup completes
-- [ ] `tailscale0` reports MTU `1280`, while Cilium routes report MTU `1230`
+- [ ] `tailscale0` reports MTU `1280` and Cilium reports `DeviceMTU 1230`
 - [ ] The selected Sonobuoy profile reports zero e2e failures
 
 Complete only the checks for optional services you installed:
@@ -1358,55 +1029,25 @@ Complete only the checks for optional services you installed:
 - [ ] The monitoring Gateway and three routes are accepted, all Certificates are ready, and Prometheus, Alertmanager, and Grafana respond through private HTTPS
 - [ ] `ProxyGroup/lab-ingress` has two Ready replicas, and the Hubble UI, Echo, and monitoring Services report `2/2 proxy backends ready and advertising`
 
-Run only the verification blocks for the optional services you installed.
-Verify identity-based API access:
+For identity-based access, check both API paths and the authenticated identity.
 
 ```bash
 kubectl --context tailscale-k0s get --raw=/readyz
-proxy_context=$(kubectl config get-contexts -o name | \
-  grep '^lab-k0s\..*\.ts\.net$')
-kubectl --context "$proxy_context" get --raw=/readyz
-kubectl --context "$proxy_context" auth whoami
-kubectl --context tailscale-k0s wait proxygroup/lab-k0s \
-  --for=condition=ProxyGroupReady=true --timeout=30s
-kubectl --context tailscale-k0s -n tailscale get pods \
-  -l tailscale.com/parent-resource=lab-k0s -o wide
+proxy_url=$(kubectl --context tailscale-k0s get proxygroup lab-k0s -o jsonpath='{.status.url}')
+kubectl --context "${proxy_url#https://}" get --raw=/readyz
+kubectl --context "${proxy_url#https://}" auth whoami
 ```
 
-Verify the shared ingress ProxyGroup when Hubble, Echo, or monitoring is
-installed:
+Inspect the installed ProxyGroups and their advertised Services. Each installed application Service should report two ready backends.
 
 ```bash
-kubectl --context tailscale-k0s wait proxygroup/lab-ingress \
-  --for=condition=ProxyGroupReady=true --timeout=30s
-kubectl --context tailscale-k0s -n tailscale get pods \
-  -l tailscale.com/parent-resource=lab-ingress -o wide
-```
-
-Verify Hubble when installed:
-
-```bash
-kubectl --context tailscale-k0s get service \
-  -n ingress-nginx hubble-ui-tailscale \
-  -o jsonpath='{.status.conditions[?(@.type=="TailscaleIngressSvcConfigured")].message}{"\n"}'
-```
-
-Verify Echo when installed:
-
-```bash
-kubectl --context tailscale-k0s get service \
-  -n envoy-gateway-system \
-  -l gateway.envoyproxy.io/owning-gateway-name=echo \
-  -o jsonpath='{.items[0].status.conditions[?(@.type=="TailscaleIngressSvcConfigured")].message}{"\n"}'
-```
-
-Verify monitoring when installed:
-
-```bash
-kubectl --context tailscale-k0s get service \
-  -n envoy-gateway-system \
-  -l gateway.envoyproxy.io/owning-gateway-name=monitoring \
-  -o jsonpath='{.items[0].status.conditions[?(@.type=="TailscaleIngressSvcConfigured")].message}{"\n"}'
+kubectl --context tailscale-k0s get proxygroup
+kubectl --context tailscale-k0s -n tailscale get pods -o wide
+kubectl --context tailscale-k0s get svc -A -o json | jq -r '
+  .items[] | select(.spec.loadBalancerClass == "tailscale") |
+  [.metadata.namespace, .metadata.name, (.status.loadBalancer.ingress[0].ip // "pending"),
+   ([.status.conditions[]? | select(.type == "TailscaleIngressSvcConfigured") | .message][0] // "pending")] |
+  @tsv'
 ```
 
 ### Verify monitoring health
@@ -1429,7 +1070,27 @@ curl --fail --silent --show-error \
 
 ## Recurring operations
 
-Use these procedures after deployment without repeating the full bootstrap.
+### Upgrade an existing cluster
+
+1. Confirm both playground run IDs and the direct `tailscale-k0s` context. Check etcd quorum and node readiness. Use `k0sctl backup --config docs/k0s/k0s.yaml --output "$backup_dir/etcd.tar.gz"` with a private off-cluster backup directory outside the repository. The archive includes cluster keys. Export workload data separately. Prometheus, Alertmanager, and Grafana use ephemeral storage. Verify those backups before restarting nodes or upgrading monitoring.
+2. Run the pre-upgrade Sonobuoy profile in Step 10. On one host at a time, run `apt-get update && apt-get install --only-upgrade tailscale` and check `tailscale version --daemon`. If the daemon still reports the old version, run `systemctl restart tailscaled`. Confirm both versions, the original Tailscale IP, SSH access, and a direct peer path before updating the next host.
+3. Check the address preview in Step 5. For a controller address change, follow [node address recovery](#reconcile-a-node-address-change) first. Review `k0sctl apply --config docs/k0s/k0s.yaml --dry-run` before applying the target version. Upgrade one Kubernetes minor at a time. Check all three etcd members and five Ready workers.
+4. Upgrade Cilium below. For installed add-ons, follow their Helm steps in deployment order. Use the Gateway-enabled cert-manager settings once Gateway API is installed. Before upgrading the existing Envoy Gateway or monitoring release, update its CRDs from the same pinned chart (below). Review server-side apply conflicts before proceeding.
+5. Reapply the two EnvoyProxy manifests so existing data planes pick up the Gateway release's Envoy image. Restore monitoring data as needed. Run the [verification checks](#verification), including private HTTPS and Grafana history, before discarding backups.
+
+For an existing release, review its bundle with `kubectl diff --server-side -f -` on the direct context. If Helm owns the changed schema, compare it with the previous chart and confirm the new CRD still serves every stored version. Review `diff --server-side --force-conflicts` before using the same flag on apply. Apply each bundle immediately before upgrading its controller. Fresh installations get these CRDs from Helm.
+
+```bash
+set -o pipefail
+helm show crds oci://docker.io/envoyproxy/gateway-helm --version v1.10.0 | \
+  kubectl --context tailscale-k0s apply --server-side -f -
+
+helm show crds kube-prometheus-stack \
+  --repo https://prometheus-community.github.io/helm-charts --version 94.2.0 | \
+  kubectl --context tailscale-k0s apply --server-side -f -
+```
+
+The monitoring chart crosses two major versions. Chart 93 updates the Prometheus Operator CRDs and RBAC. Chart 94 restarts Alertmanager with its service-account token mount disabled. [Monitoring upgrade notes](https://github.com/prometheus-community/helm-charts/blob/kube-prometheus-stack-94.2.0/charts/kube-prometheus-stack/UPGRADE.md)
 
 ### Upgrade Cilium within the 1.20 release
 
@@ -1438,13 +1099,13 @@ Render and inspect the target chart with the complete checked-in values before c
 ```bash
 helm template cilium cilium \
   --repo https://helm.cilium.io \
-  --version 1.20.4 \
+  --version 1.20.5 \
   --namespace kube-system \
   --values docs/k0s/cilium-values.yaml >/dev/null
 
 helm upgrade cilium cilium \
   --repo https://helm.cilium.io \
-  --version 1.20.4 \
+  --version 1.20.5 \
   --namespace kube-system \
   --kube-context tailscale-k0s \
   --values docs/k0s/cilium-values.yaml \
@@ -1456,7 +1117,7 @@ Apply the reviewed release and wait for the rollout:
 ```bash
 helm upgrade cilium cilium \
   --repo https://helm.cilium.io \
-  --version 1.20.4 \
+  --version 1.20.5 \
   --namespace kube-system \
   --kube-context tailscale-k0s \
   --values docs/k0s/cilium-values.yaml \
@@ -1490,24 +1151,7 @@ k0sctl apply --config docs/k0s/k0s.yaml
 
 ### Diagnose degraded connectivity
 
-Check the Tailscale path before changing Kubernetes:
-
-```bash
-(
-  set -euo pipefail
-  left=(control-plane-01 node-01 node-02 node-03)
-  right=(control-plane-02 control-plane-03 node-04 node-05)
-  for source in "${left[@]}"; do
-    ssh root@"$source" tailscale netcheck
-    for target in "${right[@]}"; do
-      ssh root@"$source" \
-        tailscale ping --timeout=20s --until-direct=true "$target"
-    done
-  done
-)
-```
-
-This cluster does not accept relayed node paths. Investigate firewall, Network Address Translation (NAT), User Datagram Protocol (UDP) reachability, and duplicate public endpoint ports when a direct path cannot be established.
+Repeat the direct-path probes in Step 4. Run `tailscale netcheck` on the affected hosts. Investigate UDP reachability, NAT mappings and playground placement if a pair stays on DERP.
 
 ### Inspect Hubble UI certificate renewal
 
@@ -1693,6 +1337,7 @@ kubectl --context tailscale-k0s -n tailscale \
 kubectl --context tailscale-k0s -n tailscale \
   wait --for=delete pod \
   -l tailscale.com/parent-resource=lab-k0s --timeout=5m
+kubectl --context tailscale-k0s delete proxyclass lab-k0s-api
 
 helm --kube-context tailscale-k0s -n tailscale \
   uninstall tailscale-operator
@@ -1709,12 +1354,12 @@ refuses to delete online, mismatched, or additional devices:
 ```bash
 (
   set -euo pipefail
-  token=$(sops decrypt --extract \
-    '["tailscale"]["access_token"]' secrets/lab.sops.yaml)
+  auth_header=$(mktemp)
   response=$(mktemp)
   selected=$(mktemp)
-  trap 'unset token; rm -f "$response" "$selected"' EXIT
-  chmod 600 "$response" "$selected"
+  trap 'rm -f "$auth_header" "$response" "$selected"' EXIT
+  sops decrypt --extract '["tailscale"]["access_token"]' secrets/lab.sops.yaml |
+    jq -Rer '"Authorization: Bearer " + .' >"$auth_header"
   api=https://api.tailscale.com/api/v2
 
   labctl playground destroy kubernetes_01_run_id
@@ -1739,7 +1384,7 @@ refuses to delete online, mismatched, or additional devices:
     <<<"$sessions" >/dev/null
 
   curl --fail-with-body --silent --show-error \
-    -H "Authorization: Bearer $token" \
+    --header "@$auth_header" \
     "$api/tailnet/-/devices" >"$response"
   expected_addresses=$(uv run --locked python -c '
 import json
@@ -1775,7 +1420,7 @@ print(json.dumps(sorted(host["privateAddress"] for host in hosts)))
   while IFS= read -r device_id; do
     curl --fail-with-body --silent --show-error \
       --request DELETE \
-      -H "Authorization: Bearer $token" \
+      --header "@$auth_header" \
       "$api/device/$device_id" >/dev/null
   done < <(jq -r '.[].id' "$selected")
 
@@ -1790,37 +1435,19 @@ Verify that the custom playground catalog contains neither Kubernetes playground
 
 Destroying a playground removes its local k0s state. Restore from the etcd backup only into a compatible, isolated recovery cluster.
 
-## Escalation
-
-Record environment-specific contacts before another operator uses this runbook:
-
-| Situation | Contact | Method |
-| --- | --- | --- |
-| Tailnet policy, device identity, or Service approval failure | Tailnet owner | Organization-approved operations channel |
-| etcd quorum loss or controller replacement | Kubernetes platform owner | Organization-approved incident channel |
-| iximiuz Labs provisioning or network failure | iximiuz Labs support | [iximiuz Labs documentation](https://labs.iximiuz.com/docs) |
-| Reproducible repository defect | Repository owner | Repository issue tracker |
-
 ## Latest maintenance
 
-2026-10-24:
+On **2026-11-28**, both existing playgrounds were upgraded in place to the [current versions](#current-versions). The direct recovery context and the identity-based API proxy were verified after the rollout.
 
-- Upgraded k0s and Tailscale on all eight hosts, Cilium, and the installed add-ons to the [current versions](#current-versions).
-- Restored Prometheus, Alertmanager, and Grafana data after the monitoring upgrade. Confirmed 32 historical `up` series and the 17-panel command-center dashboard.
-- Removed test resources, local and remote backups, and temporary restore files after verification.
-
-| Check | Result |
+| Check | Observed result |
 | --- | --- |
-| Cluster | Three etcd members, five Ready workers, 47 healthy Pods |
-| Cilium connectivity | 70/70 actions passed |
-| Sonobuoy quick profile | 8/8 e2e tests and 5/5 log plugins passed |
-| Tailscale direct paths | 16/16 host pairs and 18/18 repeated worker probes passed |
-| Private access | Both API paths and all five HTTPS endpoints passed |
-| Prometheus targets | 32/32 healthy |
+| Cluster | Three active k0s controllers, three etcd members, five Ready workers on Kubernetes 1.37.2, and 47 healthy Pods. |
+| Node network | Tailscale client and daemon 1.104.7 on all eight original node addresses. All 16 cross-playground host pairs and 18 repeated worker probes reached their peers directly. |
+| Pod network | All 70 focused Cilium connectivity actions passed. Test resources were cleaned up. |
+| Private access | Both API paths and all five private HTTPS endpoints passed. Hubble, Echo, and monitoring each advertised two ready proxy backends. |
+| Monitoring | Prometheus, Alertmanager, and Grafana data restored from pre-drain checkpoints. All 32 scrape targets were healthy, the historical query returned 32 series, and the Grafana dashboard contained 17 panels. |
 
-Full conformance remains unverified. The latest full non-disruptive run passed 450 e2e tests and failed the sample aggregated API-server test with stale `wardle.example.com/v1alpha1` discovery. All five log plugins passed. Only the quick profile was rerun after the upgrade.
-
-Replace this summary after the next maintenance run.
+Sonobuoy was stopped at the operator's request before upgrading k0s. This release has no conformance result. After verification, both playground runs returned to their original stopped state with disks preserved.
 
 ## Supporting references
 
