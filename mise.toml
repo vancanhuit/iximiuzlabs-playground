@@ -4,19 +4,19 @@ lockfile = true
 
 [tools]
 python = "3.14.8"
-uv = { version = "0.13.10", depends = ["python"] }
+uv = { version = "0.13.12", depends = ["python"] }
 kubectl = "1.37.3"
 cilium-cli = "0.20.3"
 gh = "2.106.0"
 k0sctl = "0.34.0"
 helm = "4.3.2"
 sops = "3.13.3"
-age = "1.3.2"
+age = "1.4.0"
 gitleaks = "8.30.1"
 trufflehog = "3.100.1"
 cocogitto = "7.0.0"
 # The Ansible CLI entry points belong to the ansible-core dependency.
-"pipx:ansible" = { version = "15.0.0", expose = ["ansible-core"], depends = ["python", "uv"] }
+"pipx:ansible" = { version = "15.1.0", expose = ["ansible-core"], depends = ["python", "uv"] }
 "pipx:ansible-lint" = { version = "26.11.1", depends = ["python", "uv"] }
 "aqua:cilium/hubble" = "1.20.4"
 
