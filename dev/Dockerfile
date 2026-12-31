@@ -27,40 +27,42 @@ ENV PATH="$HOME/.local/bin:$PATH"
 
 # Install development tools via mise
 RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN \
-  mise use -g \
-  starship \
-  ripgrep \
-  fd \
-  lazygit \
-  neovim \
-  ast-grep \
-  tree-sitter \
-  fzf \
-  bat \
-  shellcheck \
-  shfmt \
-  python@3.14.7 \
-  uv \
-  ruff \
-  delta \
-  node@lts \
-  atuin \
-  eza \
-  usage \
-  lua@5.1.5
+    mise use -g \
+    zellij \
+    ripgrep \
+    fd \
+    lazygit \
+    neovim \
+    ast-grep \
+    tree-sitter \
+    fzf \
+    bat \
+    shellcheck \
+    shfmt \
+    python@3.14 \
+    uv \
+    ty \
+    tombi \
+    ruff \
+    delta \
+    node@26 \
+    atuin \
+    eza \
+    yazi \
+    zoxide \
+    jq \
+    yq \
+    usage \
+    lua@5.1.5
 
 # Neovim language providers: pynvim via uv, neovim package via npm
 RUN <<EOF
 #!/usr/bin/env zsh
 set -euo pipefail
 eval "$(mise activate zsh)"
-uv tool install pynvim
+uv tool install --upgrade pynvim
 npm install -g neovim
 EOF
-
-# Shell and prompt configuration
-COPY --chown=$LAB_USER:$LAB_USER .zshrc $HOME/.zshrc
-COPY --chown=$LAB_USER:$LAB_USER starship.toml $HOME/.config/starship.toml
 
 # Git configuration
 RUN <<EOF
@@ -82,6 +84,10 @@ git config --global column.ui auto
 git config --global rerere.enabled true
 EOF
 
+RUN sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
+
 # LazyVim starter configuration
 RUN git clone --depth 1 https://github.com/LazyVim/starter $HOME/.config/nvim \
-  && rm -rf $HOME/.config/nvim/.git
+    && rm -rf $HOME/.config/nvim/.git
+
+COPY --chown=${LAB_USER}:${LAB_USER} ./robbyrussell.zsh-theme $HOME/.oh-my-zsh/custom/themes/robbyrussell.zsh-theme
